@@ -121,6 +121,13 @@ MM_PARSER_MAP: dict[
     ).get("name", None),
 }
 
+# URL media part types whose MM_PARSER_MAP parser validates URL objects with
+# Pydantic and therefore rejects omitted/None payloads allowed with a cached
+# `uuid`.
+_UUID_FALLBACK_PART_TYPES = frozenset(
+    {"image_url", "input_image", "audio_url", "video_url"}
+)
+
 
 def _get_interleaved_text_prompt(
     placeholder_storage: dict[str, list], texts: list[str]
@@ -239,7 +246,11 @@ def parse_chat_message_content_mm_part(
     part_type = part.get("type", None)
     uuid = part.get("uuid", None)
 
-    if isinstance(part_type, str) and part_type in MM_PARSER_MAP and uuid is None:  # noqa: E501
+    if (
+        isinstance(part_type, str)
+        and part_type in MM_PARSER_MAP
+        and (uuid is None or part_type not in _UUID_FALLBACK_PART_TYPES)
+    ):
         content = MM_PARSER_MAP[part_type](part)
 
         # Special case for 'image_url.detail'
@@ -251,9 +262,11 @@ def parse_chat_message_content_mm_part(
 
         return part_type, content
 
-    # Handle missing 'type' but provided direct URL fields.
-    # 'type' is required field by pydantic
-    if part_type is None or uuid is not None:
+    # Handle missing 'type' (shorthand media parts) and URL media parts with a
+    # cached 'uuid', where the URL payload may be None or empty.
+    if part_type is None or (
+        uuid is not None and part_type in _UUID_FALLBACK_PART_TYPES
+    ):
         if "image_url" in part:
             image_params = cast(CustomChatCompletionContentSimpleImageParam, part)
             image_url = image_params.get("image_url", None)
