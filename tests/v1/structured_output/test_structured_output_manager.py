@@ -4,11 +4,13 @@
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from threading import Event
 
 import numpy as np
 import pytest
-from transformers import AutoTokenizer
+from tokenizers import Tokenizer, models
+from transformers import AutoTokenizer, LlamaConfig, TokenizersBackend
 
 from vllm.config import (
     DeviceConfig,
@@ -23,6 +25,7 @@ from vllm.config.structured_outputs import StructuredOutputsBackend
 from vllm.parser.engine.adapters import ParserEngineReasoningAdapter
 from vllm.parser.engine.parser_engine import ReasoningEnd
 from vllm.reasoning import ReasoningParser
+from vllm.reasoning.deepseek_r1_reasoning_parser import DeepSeekR1ReasoningParser
 from vllm.reasoning.kimi_k3_reasoning_parser import KimiK3ReasoningParser
 from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.request import Request
@@ -1051,3 +1054,102 @@ def test_clear_backend_without_grammar(skip_tokenizer_init, max_num_seqs):
     for executor in executors:
         with pytest.raises(RuntimeError, match="cannot schedule new futures"):
             executor.submit(int, 0)
+
+
+def _make_offline_tokenizer_model(
+    path: Path, *, special_tokens: tuple[str, ...] = ()
+) -> str:
+    """Create a minimal local model directory with a real HF tokenizer."""
+    vocab = {"[UNK]": 0, "yes": 1, "no": 2}
+    backend = Tokenizer(models.BPE(vocab, [], unk_token="[UNK]"))
+    if special_tokens:
+        backend.add_special_tokens(list(special_tokens))
+    tokenizer = TokenizersBackend(tokenizer_object=backend, unk_token="[UNK]")
+    tokenizer.save_pretrained(path)
+    LlamaConfig(
+        architectures=["LlamaForCausalLM"],
+        hidden_size=256,
+        intermediate_size=512,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        vocab_size=len(tokenizer),
+        max_position_embeddings=2048,
+    ).save_pretrained(path)
+    return str(path)
+
+
+@pytest.mark.parametrize(
+    ("parser_name", "cause_match"),
+    [
+        ("deepseek_r1", "could not locate think start/end tokens"),
+        ("step3", "could not locate think end token"),
+        ("hy_v4", "could not locate think start/end tokens"),
+    ],
+)
+def test_init_rejects_incompatible_reasoning_parser(
+    tmp_path: Path, parser_name: str, cause_match: str
+):
+    """Incompatible `structured_outputs_config.reasoning_parser` must fail at
+    manager init rather than crashing EngineCore on the first request (#79740).
+    """
+    model_dir = _make_offline_tokenizer_model(tmp_path)
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(model=model_dir),
+        device_config=DeviceConfig(device="cpu"),
+        structured_outputs_config=StructuredOutputsConfig(reasoning_parser=parser_name),
+    )
+
+    with pytest.raises(ValueError, match=parser_name) as exc_info:
+        StructuredOutputManager(vllm_config)
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+    assert cause_match in str(exc_info.value)
+
+
+def test_init_accepts_compatible_reasoning_parser(tmp_path: Path):
+    """A tokenizer containing the parser's required tokens passes init."""
+    model_dir = _make_offline_tokenizer_model(
+        tmp_path, special_tokens=("<think>", "</think>")
+    )
+    manager = StructuredOutputManager(
+        VllmConfig(
+            model_config=ModelConfig(model=model_dir),
+            device_config=DeviceConfig(device="cpu"),
+            structured_outputs_config=StructuredOutputsConfig(
+                reasoning_parser="deepseek_r1"
+            ),
+        )
+    )
+    try:
+        assert manager.reasoner_cls is DeepSeekR1ReasoningParser
+        req = Request(
+            request_id="compat-reasoner",
+            prompt_token_ids=[1],
+            sampling_params=SamplingParams(
+                structured_outputs=StructuredOutputsParams(choice=["yes", "no"])
+            ),
+            pooling_params=None,
+        )
+        assert isinstance(manager._get_reasoner(req), DeepSeekR1ReasoningParser)
+    finally:
+        manager.clear_backend()
+
+
+def test_init_skips_reasoning_parser_validation_when_skip_tokenizer_init(
+    tmp_path: Path,
+):
+    """`skip_tokenizer_init=True` leaves tokenizer and reasoner_cls unset."""
+    model_dir = _make_offline_tokenizer_model(tmp_path)
+    manager = StructuredOutputManager(
+        VllmConfig(
+            model_config=ModelConfig(model=model_dir, skip_tokenizer_init=True),
+            device_config=DeviceConfig(device="cpu"),
+            structured_outputs_config=StructuredOutputsConfig(
+                reasoning_parser="deepseek_r1"
+            ),
+        )
+    )
+    try:
+        assert manager.reasoner_cls is None
+    finally:
+        manager.clear_backend()
