@@ -6,6 +6,7 @@ import json
 import pytest
 
 from tests.parser.engine.replay_harness import MockTokenizer, _test_request
+from vllm.parser.ling3 import Ling3Parser
 from vllm.reasoning import ReasoningParserManager
 from vllm.tool_parsers import ToolParserManager
 
@@ -104,3 +105,40 @@ def test_ling3_tool_call_without_args():
     assert result.content is None
     assert result.tool_calls[0].function.name == "ping"
     assert json.loads(result.tool_calls[0].function.arguments) == {}
+
+
+def test_ling3_object_arg_with_literal_arg_value_end():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "save",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"p": {"type": "object"}},
+                },
+            },
+        }
+    ]
+    req = _test_request(tools=tools)
+    text = (
+        "</think><tool_call>save<arg_key>p</arg_key>"
+        '<arg_value>{"a": "see </arg_value> here"}</arg_value></tool_call>'
+    )
+
+    result = Ling3Parser(_tokenizer(), req.tools).extract_tool_calls(text, req)
+    assert result.tools_called
+    assert len(result.tool_calls) == 1
+    assert json.loads(result.tool_calls[0].function.arguments) == {
+        "p": {"a": "see </arg_value> here"}
+    }
+
+    stream_parser = Ling3Parser(_tokenizer(), req.tools)
+    chunks = [text[i : i + 3] for i in range(0, len(text), 3)]
+    args: list[str] = []
+    for i, chunk in enumerate(chunks):
+        delta = stream_parser.parse_delta(chunk, [], req, finished=i == len(chunks) - 1)
+        for tc in (delta and delta.tool_calls) or []:
+            if tc.function and tc.function.arguments:
+                args.append(tc.function.arguments)
+    assert "".join(args) == result.tool_calls[0].function.arguments

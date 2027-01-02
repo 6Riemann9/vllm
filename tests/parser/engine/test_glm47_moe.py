@@ -11,6 +11,7 @@ non-streaming parse, without converting the whole argument on every delta.
 """
 
 import dataclasses
+import json
 
 import pytest
 
@@ -344,3 +345,131 @@ class TestStreamedToolArguments:
     )
     def test_no_value_extender_unless_open_value_is_last(self, raw_args):
         assert _glm47_arg_value_extender(raw_args) is None
+
+
+SAVE_TOOL = ChatCompletionToolsParam(
+    type="function",
+    function={
+        "name": "save",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "p": {"type": "object"},
+                "items": {"type": "array"},
+                "code": {"type": "string"},
+                "q": {"type": "string"},
+            },
+        },
+    },
+)
+
+
+class TestArgValueEndInsideJsonString:
+    @pytest.mark.parametrize(
+        "arg_key, raw_json, expected_value",
+        [
+            (
+                "p",
+                '{"a": "see </arg_value> here"}',
+                {"a": "see </arg_value> here"},
+            ),
+            (
+                "p",
+                '\n  {"a": "</arg_value>", "b": "q \\" </arg_value> \\\\"}  \n',
+                {"a": "</arg_value>", "b": 'q " </arg_value> \\'},
+            ),
+            (
+                "items",
+                '["see </arg_value> here", {"nested": ["\\" </arg_value> \\\\"]}]',
+                ["see </arg_value> here", {"nested": ['" </arg_value> \\']}],
+            ),
+        ],
+        ids=["object", "whitespace_and_escapes", "nested_array"],
+    )
+    @pytest.mark.parametrize("use_schema", [True, False], ids=["schema", "no_schema"])
+    def test_json_arg_with_literal_arg_value_end(
+        self, mock_request, arg_key, raw_json, expected_value, use_schema
+    ):
+        mock_request.tools = [SAVE_TOOL] if use_schema else []
+        text = (
+            f"{THINK_END}{TOOL_CALL_START}save"
+            f"<arg_key>{arg_key}</arg_key><arg_value>{raw_json}</arg_value>"
+            f"<arg_key>q</arg_key><arg_value>ok</arg_value>{TOOL_CALL_END}"
+        )
+
+        result = Glm47MoeParser(make_mock_tokenizer(VOCAB)).extract_tool_calls(
+            text, mock_request
+        )
+        expected_args = {
+            arg_key: expected_value if use_schema else raw_json,
+            "q": "ok",
+        }
+        assert len(result.tool_calls) == 1
+        assert json.loads(result.tool_calls[0].function.arguments) == expected_args
+
+        for chunk_size in (1, 5):
+            streamed = _stream_arguments(
+                Glm47MoeParser(make_mock_tokenizer(VOCAB)),
+                mock_request,
+                _pieces(text, chunk_size),
+            )
+            assert streamed == result.tool_calls[0].function.arguments
+
+    def test_cached_streaming_survives_every_split_position(self, mock_request):
+        mock_request.tools = [SAVE_TOOL]
+        text = (
+            f"{THINK_END}{TOOL_CALL_START}save"
+            '<arg_key>p</arg_key><arg_value>{"a": "see </arg_value> here"}</arg_value>'
+            f"<arg_key>q</arg_key><arg_value>ok</arg_value>{TOOL_CALL_END}"
+        )
+        expected = Glm47MoeParser(make_mock_tokenizer(VOCAB)).extract_tool_calls(
+            text, mock_request
+        )
+        expected_args = expected.tool_calls[0].function.arguments
+        assert json.loads(expected_args) == {
+            "p": {"a": "see </arg_value> here"},
+            "q": "ok",
+        }
+
+        for split in range(1, len(text)):
+            streamed = _stream_arguments(
+                Glm47MoeParser(make_mock_tokenizer(VOCAB)),
+                mock_request,
+                [text[:split], text[split:]],
+            )
+            assert streamed == expected_args, f"mismatch at split={split}"
+
+    @pytest.mark.parametrize(
+        "raw_value",
+        [
+            "{not json at all}",
+            "[a, b]",
+            '{"unclosed": "str',
+            '{"a": 1} trailing text',
+        ],
+        ids=["invalid_object", "invalid_array", "unclosed_json_prefix", "trailing"],
+    )
+    def test_non_json_brace_string_still_closes_normally(self, mock_request, raw_value):
+        mock_request.tools = [SAVE_TOOL]
+        text = (
+            f"{THINK_END}{TOOL_CALL_START}save"
+            f"<arg_key>code</arg_key><arg_value>{raw_value}</arg_value>"
+            f"<arg_key>q</arg_key><arg_value>ok</arg_value>{TOOL_CALL_END}"
+        )
+
+        result = Glm47MoeParser(make_mock_tokenizer(VOCAB)).extract_tool_calls(
+            text, mock_request
+        )
+        assert len(result.tool_calls) == 1
+        assert json.loads(result.tool_calls[0].function.arguments) == {
+            "code": raw_value,
+            "q": "ok",
+        }
+
+        for chunk_size in (1, 7):
+            streamed = _stream_arguments(
+                Glm47MoeParser(make_mock_tokenizer(VOCAB)),
+                mock_request,
+                _pieces(text, chunk_size),
+            )
+            assert streamed == result.tool_calls[0].function.arguments

@@ -54,6 +54,54 @@ GLM_TURN_BOUNDARIES = frozenset(
 )
 
 _VALUE_START_RE = re.compile(r"\s*" + re.escape(ARG_VALUE_START))
+_JSON_DECODER = json.JSONDecoder()
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+_JSON_TRUNCATED_NUMBER_TAILS = frozenset(("-", ".", "e", "E", "e+", "e-", "E+", "E-"))
+_JSON_KEYWORDS = ("true", "false", "null")
+
+
+def _is_incomplete_json_prefix(text: str, err: json.JSONDecodeError) -> bool:
+    """Return True if `raw_decode` failed only because `text` ended mid-JSON."""
+    if err.pos >= len(text) or err.msg.startswith("Unterminated string"):
+        return True
+    tail = text[err.pos :]
+    if err.msg.startswith("Invalid \\uXXXX"):
+        return (
+            len(tail) <= 4
+            and tail.startswith("u")
+            and all(c in _HEX_DIGITS for c in tail[1:])
+        )
+    return tail in _JSON_TRUNCATED_NUMBER_TAILS or any(
+        kw.startswith(tail) for kw in _JSON_KEYWORDS
+    )
+
+
+def _find_value_end(text: str, value_start: int, partial: bool) -> int:
+    """Find the closing `</arg_value>` for a value starting at `value_start`.
+
+    For JSON object/array values, skip literal `</arg_value>` markers inside
+    JSON strings by locating the end of the JSON container first.
+    """
+    first_end = text.find(ARG_VALUE_END, value_start)
+    if first_end < 0:
+        return -1
+
+    ws_end = value_start
+    while ws_end < first_end and text[ws_end].isspace():
+        ws_end += 1
+    if ws_end >= first_end or text[ws_end] not in ("{", "["):
+        return first_end
+
+    try:
+        _, json_end = _JSON_DECODER.raw_decode(text, ws_end)
+    except json.JSONDecodeError as err:
+        if partial and _is_incomplete_json_prefix(text, err):
+            return -1
+        return first_end
+
+    if json_end <= first_end:
+        return first_end
+    return text.find(ARG_VALUE_END, json_end)
 
 
 def _find_arg(text: str, pos: int) -> tuple[int, int, int] | None:
@@ -77,11 +125,13 @@ def _find_arg(text: str, pos: int) -> tuple[int, int, int] | None:
     return None
 
 
-def _closed_args(text: str, pos: int) -> Iterator[tuple[int, str, str, int]]:
+def _closed_args(
+    text: str, pos: int, partial: bool = False
+) -> Iterator[tuple[int, str, str, int]]:
     """Yield `(start, key, value, end)` for each closed argument from `pos`."""
     while (arg := _find_arg(text, pos)) is not None:
         key_start, key_end, value_start = arg
-        value_end = text.find(ARG_VALUE_END, value_start)
+        value_end = _find_value_end(text, value_start, partial)
         if value_end < 0:
             return
         pos = value_end + len(ARG_VALUE_END)
@@ -121,7 +171,7 @@ def _glm47_parse_args(
         pos = len(closed.text)
     start = pos
 
-    for arg_start, key, value, end in _closed_args(raw_args, pos):
+    for arg_start, key, value, end in _closed_args(raw_args, pos, partial):
         outside.append(raw_args[pos:arg_start])
         params[key.strip()] = value
         pos = end
@@ -139,8 +189,13 @@ def _glm47_parse_args(
             key_start, key_end, value_start = arg
             key = remaining[key_start:key_end].strip()
             if key:
-                params[key] = remaining[value_start:]
-                open_key = key
+                open_value = remaining[value_start:]
+                pending_end = open_value.find(ARG_VALUE_END)
+                if pending_end >= 0:
+                    params[key] = open_value[:pending_end]
+                else:
+                    params[key] = open_value
+                    open_key = key
 
     return params, open_key
 
