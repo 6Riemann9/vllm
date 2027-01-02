@@ -473,3 +473,200 @@ class TestArgValueEndInsideJsonString:
                 _pieces(text, chunk_size),
             )
             assert streamed == result.tool_calls[0].function.arguments
+
+    @pytest.mark.parametrize(
+        "s_schema, first_val, second_val",
+        [
+            ({"type": "string"}, '{"a": "', '"}'),
+            ({"type": ["string", "null"]}, '{"a": "', '"}'),
+            ({"anyOf": [{"type": "string"}, {"type": "null"}]}, '["', '"]'),
+        ],
+        ids=["string_object_split", "nullable_type_list", "anyof_string_array_split"],
+    )
+    def test_string_schema_args_forming_json_across_boundary(
+        self, mock_request, s_schema, first_val, second_val
+    ):
+        """Two string-typed args that form valid JSON when concatenated must
+        not swallow the second arg into the first."""
+        mock_request.tools = [
+            ChatCompletionToolsParam(
+                type="function",
+                function={
+                    "name": "join_parts",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "s": s_schema,
+                            "q": {"type": "string"},
+                        },
+                    },
+                },
+            )
+        ]
+        text = (
+            f"{THINK_END}{TOOL_CALL_START}join_parts"
+            f"<arg_key>s</arg_key><arg_value>{first_val}</arg_value>"
+            f"<arg_key>q</arg_key><arg_value>{second_val}</arg_value>"
+            f"{TOOL_CALL_END}"
+        )
+
+        result = Glm47MoeParser(make_mock_tokenizer(VOCAB)).extract_tool_calls(
+            text, mock_request
+        )
+        assert len(result.tool_calls) == 1
+        assert json.loads(result.tool_calls[0].function.arguments) == {
+            "s": first_val,
+            "q": second_val,
+        }
+
+        for chunk_size in (1, 5):
+            streamed = _stream_arguments(
+                Glm47MoeParser(make_mock_tokenizer(VOCAB)),
+                mock_request,
+                _pieces(text, chunk_size),
+            )
+            assert streamed == result.tool_calls[0].function.arguments
+
+    def test_mixed_string_and_object_args_in_same_call(self, mock_request):
+        mock_request.tools = [
+            ChatCompletionToolsParam(
+                type="function",
+                function={
+                    "name": "mixed",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "s": {"type": "string"},
+                            "p": {"type": "object"},
+                            "q": {"type": "string"},
+                        },
+                    },
+                },
+            )
+        ]
+        text = (
+            f"{THINK_END}{TOOL_CALL_START}mixed"
+            '<arg_key>s</arg_key><arg_value>{"a": "</arg_value>'
+            '<arg_key>q</arg_key><arg_value>"}</arg_value>'
+            '<arg_key>p</arg_key><arg_value>{"b": "see </arg_value> here"}'
+            "</arg_value>"
+            f"{TOOL_CALL_END}"
+        )
+
+        result = Glm47MoeParser(make_mock_tokenizer(VOCAB)).extract_tool_calls(
+            text, mock_request
+        )
+        assert len(result.tool_calls) == 1
+        assert json.loads(result.tool_calls[0].function.arguments) == {
+            "s": '{"a": "',
+            "p": {"b": "see </arg_value> here"},
+            "q": '"}',
+        }
+
+        for chunk_size in (1, 5):
+            streamed = _stream_arguments(
+                Glm47MoeParser(make_mock_tokenizer(VOCAB)),
+                mock_request,
+                _pieces(text, chunk_size),
+            )
+            assert streamed == result.tool_calls[0].function.arguments
+
+    def test_two_calls_with_identical_raw_args_and_different_schemas(
+        self, mock_request
+    ):
+        mock_request.tools = [
+            ChatCompletionToolsParam(
+                type="function",
+                function={
+                    "name": "tool_obj",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "s": {"type": "object"},
+                            "q": {"type": "string"},
+                        },
+                    },
+                },
+            ),
+            ChatCompletionToolsParam(
+                type="function",
+                function={
+                    "name": "tool_str",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "s": {"type": "string"},
+                            "q": {"type": "string"},
+                        },
+                    },
+                },
+            ),
+        ]
+        raw_pair = (
+            '<arg_key>s</arg_key><arg_value>{"a": "</arg_value>'
+            '<arg_key>q</arg_key><arg_value>"}</arg_value>'
+        )
+        text = (
+            f"{THINK_END}"
+            f"{TOOL_CALL_START}tool_obj{raw_pair}{TOOL_CALL_END}"
+            f"{TOOL_CALL_START}tool_str{raw_pair}{TOOL_CALL_END}"
+        )
+
+        result = Glm47MoeParser(make_mock_tokenizer(VOCAB)).extract_tool_calls(
+            text, mock_request
+        )
+        assert len(result.tool_calls) == 2
+        assert json.loads(result.tool_calls[0].function.arguments) == {
+            "s": {"a": "</arg_value><arg_key>q</arg_key><arg_value>"}
+        }
+        assert json.loads(result.tool_calls[1].function.arguments) == {
+            "s": '{"a": "',
+            "q": '"}',
+        }
+
+        streamed = _stream_arguments(
+            Glm47MoeParser(make_mock_tokenizer(VOCAB)),
+            mock_request,
+            _pieces(text, 5),
+        )
+        assert streamed == "".join(c.function.arguments for c in result.tool_calls)
+
+    @pytest.mark.parametrize(
+        "p_schema",
+        [
+            {"$ref": "#/$defs/Payload"},
+            {"anyOf": [{"$ref": "#/$defs/Payload"}, {"type": "null"}]},
+            {"anyOf": [{"type": "object"}, {"type": "string"}]},
+            {},
+        ],
+        ids=["ref", "nullable_ref", "object_or_string", "untyped"],
+    )
+    def test_ref_and_union_schemas_still_scan_json_containers(
+        self, mock_request, p_schema
+    ):
+        mock_request.tools = [
+            ChatCompletionToolsParam(
+                type="function",
+                function={
+                    "name": "save",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"p": p_schema, "q": {"type": "string"}},
+                    },
+                },
+            )
+        ]
+        raw_json = '{"a": "see </arg_value> here"}'
+        text = (
+            f"{THINK_END}{TOOL_CALL_START}save"
+            f"<arg_key>p</arg_key><arg_value>{raw_json}</arg_value>"
+            f"<arg_key>q</arg_key><arg_value>ok</arg_value>{TOOL_CALL_END}"
+        )
+
+        result = Glm47MoeParser(make_mock_tokenizer(VOCAB)).extract_tool_calls(
+            text, mock_request
+        )
+        assert len(result.tool_calls) == 1
+        parsed = json.loads(result.tool_calls[0].function.arguments)
+        assert parsed["q"] == "ok"
+        assert parsed["p"] in ({"a": "see </arg_value> here"}, raw_json)

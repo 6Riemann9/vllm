@@ -142,3 +142,58 @@ def test_ling3_object_arg_with_literal_arg_value_end():
             if tc.function and tc.function.arguments:
                 args.append(tc.function.arguments)
     assert "".join(args) == result.tool_calls[0].function.arguments
+
+
+def test_ling3_string_args_forming_json_across_boundary():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "join_parts",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "s": {"type": "string"},
+                        "q": {"type": "string"},
+                    },
+                },
+            },
+        }
+    ]
+    req = _test_request(tools=tools)
+    text = (
+        "</think><tool_call>join_parts"
+        '<arg_key>s</arg_key><arg_value>{"a": "</arg_value>'
+        '<arg_key>q</arg_key><arg_value>"}</arg_value></tool_call>'
+    )
+
+    result = Ling3Parser(_tokenizer(), req.tools).extract_tool_calls(text, req)
+    assert result.tools_called
+    assert len(result.tool_calls) == 1
+    assert json.loads(result.tool_calls[0].function.arguments) == {
+        "s": '{"a": "',
+        "q": '"}',
+    }
+
+    for chunk_size in (1, 3):
+        stream_parser = Ling3Parser(_tokenizer(), req.tools)
+        chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
+        args: list[str] = []
+        for i, chunk in enumerate(chunks):
+            delta = stream_parser.parse_delta(
+                chunk, [], req, finished=i == len(chunks) - 1
+            )
+            for tc in (delta and delta.tool_calls) or []:
+                if tc.function and tc.function.arguments:
+                    args.append(tc.function.arguments)
+        assert "".join(args) == result.tool_calls[0].function.arguments
+
+    # Also verify through the serving ToolParser adapter (`--tool-call-parser ling3`).
+    adapter = ToolParserManager.get_tool_parser("ling3")(_tokenizer(), req.tools)
+    content = text.removeprefix("</think>")
+    adapted = adapter.extract_tool_calls(content, req)
+    assert adapted.tools_called
+    assert json.loads(adapted.tool_calls[0].function.arguments) == {
+        "s": '{"a": "',
+        "q": '"}',
+    }

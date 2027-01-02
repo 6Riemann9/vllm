@@ -54,6 +54,7 @@ class Ling3Parser(Glm47MoeParser):
             parser_config,
         )
         ParserEngine.__init__(self, tokenizer, tools, **kwargs)
+        self._init_arg_parsing()
 
     @property
     def reasoning_start_str(self) -> str:
